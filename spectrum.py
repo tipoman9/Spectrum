@@ -3,15 +3,63 @@ import re
 import time
 from scapy.all import RadioTap, Dot11, sendp, sniff
 import threading
+import matplotlib
+matplotlib.use('TkAgg')
+import matplotlib.pyplot as plt
 
-TX_WLAN = 'wlxc8fe0f47c002'
-RX_WLAN = 'wlx7822884b26a7'
+plt.ion()
+fig, ax = plt.subplots(figsize=(10, 4))
+plt.show(block=False)
+
+import signal
+import sys
+
+#TX_WLAN = 'wlxc8fe0f47c002'
+#RX_WLAN = 'wlx7822884b26a7'
+
+
+def enumerate_long_wifi_adapters():
+    result = subprocess.check_output(
+        "iwconfig 2>&1 | grep '^[a-zA-Z0-9]' | awk 'length($1) >= 10 {print $1}' | sort",
+        shell=True,
+        text=True
+    )
+    adapters = [line.strip() for line in result.strip().splitlines() if line.strip()]
+    return adapters
+
+# Get adapters
+adapters = enumerate_long_wifi_adapters()
+
+if len(adapters) < 2:
+    print("ERROR: Less than two wifi adapters found with >=10 character names. Exiting.")
+    sys.exit(1)
+
+print("Available wifi adapters (>=10 char names):")
+for idx, name in enumerate(adapters):
+    print(f"  [{idx}] {name}")
+
+# Optionally: prompt user to select, or just pick first two
+# Uncomment this block for user prompt:
+# tx_idx = int(input(f"Select Tx adapter (0-{len(adapters)-1}): "))
+# rx_idx = int(input(f"Select Rx adapter (0-{len(adapters)-1}, not {tx_idx}): "))
+# if tx_idx == rx_idx:
+#     print("Tx and Rx must be different!")
+#     sys.exit(1)
+# TX_WLAN = adapters[tx_idx]
+# RX_WLAN = adapters[rx_idx]
+
+# Or simply auto-select:
+TX_WLAN = adapters[1]
+RX_WLAN = adapters[0]
+print(f"Using TX_WLAN: {TX_WLAN}, RX_WLAN: {RX_WLAN}")
+
 
 PACKET_COUNT = 10
 PACKET_LEN = 1400
 PACKET_PAYLOAD = b'z' * PACKET_LEN
 ZZZ_PREFIX = b'z' * 16
-DELAY_BETWEEN_CHANNELS = 0.05  # 50ms
+DELAY_BETWEEN_CHANNELS = 0.02  # 50ms
+REFRESH_INTERVAL = 0.02  # seconds
 
 class RssiStats:
     def __init__(self):
@@ -62,13 +110,16 @@ def set_monitor_mode(wifi_id):
 
 def get_supported_channels_and_freqs(wifi_id):
     iw_list = subprocess.check_output(['sudo', 'iw', 'list'], text=True)
+    seen = set()
     channel_info = []
     for line in iw_list.splitlines():
         freq_match = re.match(r'\s*\*\s*(\d+) MHz \[([0-9]+)\]', line)
         if freq_match:
             freq = int(freq_match.group(1))
             channel = int(freq_match.group(2))
-            channel_info.append({'channel': channel, 'freq': freq})
+            if channel not in seen:
+                seen.add(channel)
+                channel_info.append({'channel': channel, 'freq': freq})
     return channel_info
 
 def set_channel(wifi_id, channel):
@@ -86,7 +137,7 @@ def inject_packets_mcs0(wifi_id, count, payload):
         ) /
         payload
     )
-    sendp(packet, iface=wifi_id, count=count, inter=0.01, verbose=0)
+    sendp(packet, iface=wifi_id, count=count, inter=0.00, verbose=0) #inter=0.01
 
 def rx_sniffer(stats: RssiStats, rx_iface: str):
     def handle_packet(pkt):
@@ -104,7 +155,36 @@ def rx_sniffer(stats: RssiStats, rx_iface: str):
     while stats.running:
         sniff(iface=rx_iface, prn=handle_packet, store=0, timeout=1)
 
+def draw_full_chart(freqs, avgs, unknown_max, losses, ax):
+    ax.clear()
+    ax.set_xlabel('Frequency (MHz)')
+    ax.set_ylabel('RSSI (dBm)')
+    ax.set_title('Per-channel average RSSI (known, blue), unknown max (orange)')
+    ax.grid(True, linestyle='--', alpha=0.6)
+    ax.plot(freqs, avgs, marker='o', color='blue', label='Avg RSSI (known packets)')
+    loss_freqs = [freqs[i] for i in losses]
+    loss_avgs = [avgs[i] for i in losses]
+    if loss_freqs:
+        ax.scatter(loss_freqs, loss_avgs, color='red', zorder=5, s=80, label='Packet loss (known)')
+    ax.plot(freqs, unknown_max, linestyle='dashed', color='orange', marker='x', label='Max RSSI (unknown packets)')
+    ax.legend()
+    plt.pause(0.01)
+
+def overlay_green_dot(freq, avg, ax):
+    ax.scatter([freq], [avg], color='green', zorder=7, s=40, label='_nolegend_')
+    plt.pause(0.01)
+
+
 def main():
+    def signal_handler(sig, frame):
+        print("\n[*] Exiting...")
+        stats.running = False
+        rx_thread.join(timeout=2)
+        plt.close()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, signal_handler)
+
     print(f"[*] Setting {TX_WLAN} and {RX_WLAN} to monitor mode...")
     set_monitor_mode(TX_WLAN)
     set_monitor_mode(RX_WLAN)
@@ -118,31 +198,80 @@ def main():
     rx_thread.start()
 
     valid_channels = []
+    channel_freq_map = {}
+    channel_rssi_history = {}
+
+    # Discover valid channels only once, update GUI after each
     for ch in channels:
         channel_num = ch['channel']
         freq = ch['freq']
-        # Try both adapters, skip if either fails
         try:
             set_channel(TX_WLAN, channel_num)
             set_channel(RX_WLAN, channel_num)
+            valid_channels.append(channel_num)
+            channel_freq_map[channel_num] = freq
+            channel_rssi_history[channel_num] = []
         except subprocess.CalledProcessError:
-            # Exclude this channel
             continue
-        valid_channels.append((channel_num, freq))
-        inject_packets_mcs0(TX_WLAN, PACKET_COUNT, PACKET_PAYLOAD)
-        time.sleep(DELAY_BETWEEN_CHANNELS)
-        stats_dict = stats.get_stats_and_reset()
-        # Print in single line per channel
-        print(f"[*] Ch {channel_num} ({freq} MHz): "
-              f"match={stats_dict['matching_packets']} "
-              f"min={stats_dict['min_rssi']} "
-              f"max={stats_dict['max_rssi']} "
-              f"avg={stats_dict['avg_rssi']:.2f}" if stats_dict['avg_rssi'] is not None else "avg=None",
-              f"| unknown={stats_dict['unknown_packets']} max={stats_dict['unknown_max_rssi']}")
-    stats.running = False
-    rx_thread.join(timeout=2)
-    print("[*] Valid channels enumerated:", [ch for ch, freq in valid_channels])
-    print("[*] Done.")
+        plt.pause(0.01)  # Allow GUI to update during discovery
+
+    if not valid_channels:
+        print("No valid channels found. Exiting.")
+        stats.running = False
+        rx_thread.join(timeout=2)
+        return
+
+    print("[*] Starting channel scan loop. Press Ctrl+C to exit.")
+
+    while True:
+        avg_rssi_per_channel = []
+        freqs = []
+        unknown_max_per_channel = []
+        loss_indices = []
+
+        # Do NOT clear or redraw the chart during this scan!
+        for idx, channel_num in enumerate(valid_channels[:]):
+            freq = channel_freq_map[channel_num]
+            try:
+                set_channel(RX_WLAN, channel_num)
+                set_channel(TX_WLAN, channel_num)
+                #print("*")
+            except subprocess.CalledProcessError:
+                valid_channels.remove(channel_num)
+                continue
+
+            #inject_packets_mcs0(TX_WLAN, PACKET_COUNT, PACKET_PAYLOAD)
+            time.sleep(DELAY_BETWEEN_CHANNELS)
+
+            stats_dict = stats.get_stats_and_reset()
+            avg = stats_dict['avg_rssi']
+            avg_rssi_per_channel.append(avg if avg is not None else float('nan'))
+            freqs.append(freq)
+            unknown_max_per_channel.append(
+                stats_dict['unknown_max_rssi'] if stats_dict['unknown_max_rssi'] is not None else float('nan')
+            )
+
+            if stats_dict['matching_packets'] < PACKET_COUNT:
+                loss_indices.append(len(freqs)-1)
+
+            print(f"[*] Ch {channel_num} ({freq} MHz): "
+                f"match={stats_dict['matching_packets']} "
+                f"min={stats_dict['min_rssi']} "
+                f"max={stats_dict['max_rssi']} "
+                f"avg={avg:.2f}" if avg is not None else "avg=None",
+                f"| unknown={stats_dict['unknown_packets']} max={stats_dict['unknown_max_rssi']}")
+
+            # Only overlay the green dot for current channel
+            # overlay_green_dot(freq, avg, ax)
+            # plt.pause(0.01)
+
+        # Now redraw the full chart (clear+plot)
+        draw_full_chart(freqs, avg_rssi_per_channel, unknown_max_per_channel, loss_indices, ax)
+        plt.pause(0.1)
+        time.sleep(REFRESH_INTERVAL)
+
+
+
 
 if __name__ == '__main__':
     main()
