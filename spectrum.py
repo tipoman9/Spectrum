@@ -240,7 +240,7 @@ def main():
                 valid_channels.remove(channel_num)
                 continue
 
-            #inject_packets_mcs0(TX_WLAN, PACKET_COUNT, PACKET_PAYLOAD)
+            inject_packets_mcs0(TX_WLAN, PACKET_COUNT, PACKET_PAYLOAD)
             time.sleep(DELAY_BETWEEN_CHANNELS)
 
             stats_dict = stats.get_stats_and_reset()
