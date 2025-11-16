@@ -1,7 +1,7 @@
 import subprocess
 import re
 import time
-from scapy.all import RadioTap, sniff
+from scapy.all import RadioTap, Dot11, sniff
 import threading
 import matplotlib
 matplotlib.use('TkAgg')
@@ -23,32 +23,44 @@ def enumerate_long_wifi_adapters():
     adapters = [line.strip() for line in result.strip().splitlines() if line.strip()]
     return adapters
 
+#Current channels that is listened on
+ch_num=0
+
+freq_map = {}
+
 # Get adapters
 adapters = enumerate_long_wifi_adapters()
-if len(adapters) < 2:
-    print("ERROR: Less than two wifi adapters found with >=10 character names. Exiting.")
+if len(adapters) < 1:
+    print("ERROR: Less than one wifi adapters found with >=10 character names. Exiting.")
     sys.exit(1)
 
 RX1 = adapters[0]
 RX2 = adapters[1]
 print(f"Using RX1: {RX1}, RX2: {RX2}")
 
-# === Packet counter ===
-class PacketCounter:
+# === RSSI Stats Class ===
+class RssiStats:
     def __init__(self):
-        self.count = 0
-        self.lock = threading.Lock()
+        self.total_rssi = 0
+        self.packet_count = 0
         self.running = True
+        self.lock = threading.Lock()
 
-    def increment(self):
+    def update(self, rssi):
         with self.lock:
-            self.count += 1
+            self.total_rssi += rssi
+            self.packet_count += 1
 
-    def get_and_reset(self):
+    def get_stats_and_reset(self):
         with self.lock:
-            val = self.count
-            self.count = 0
-            return val
+            avg = self.total_rssi / self.packet_count if self.packet_count > 0 else None
+            stats = {
+                'avg_rssi': avg,
+                'packet_count': self.packet_count
+            }
+            self.total_rssi = 0
+            self.packet_count = 0
+            return stats
 
 def set_monitor_mode(wifi_id):
     subprocess.run(['sudo', 'ip', 'link', 'set', wifi_id, 'down'], check=True)
@@ -57,7 +69,19 @@ def set_monitor_mode(wifi_id):
 
 def get_supported_channels_and_freqs(wifi_id):
     """Parses only the first real 5 GHz band channels from iw list."""
-    iw_list = subprocess.check_output(['sudo', 'iw', 'list'], text=True)
+    #iw_list = subprocess.check_output(['sudo', 'iw', 'list'], text=True)
+    
+    phy = subprocess.check_output(
+        f"iw dev {wifi_id} info | awk '/wiphy/ {{print \"phy\"$2}}'",
+        shell=True, text=True
+    ).strip()
+
+    # Run iw for that specific phy
+    iw_list = subprocess.check_output(
+        ['sudo', 'iw', 'phy', phy, 'info'],
+        text=True
+    )
+    
     seen = set()
     channel_info = []
     inside_5ghz_band = False
@@ -74,7 +98,6 @@ def get_supported_channels_and_freqs(wifi_id):
             freq = int(freq_match.group(1))
             channel = int(freq_match.group(2))
 
-            # ✅ Start collecting at first 5 GHz freq
             if 4900 <= freq <= 6000 and not inside_5ghz_band:
                 inside_5ghz_band = True
 
@@ -88,65 +111,95 @@ def get_supported_channels_and_freqs(wifi_id):
 def set_channel(wifi_id, channel):
     subprocess.run(['sudo', 'iw', 'dev', wifi_id, 'set', 'channel', str(channel), 'HT20'], check=True)
 
-def rx_sniffer(counter: PacketCounter, iface: str):
-    """Continuously sniff packets and increment counter."""
-    def handle(pkt):
-        if pkt.haslayer(RadioTap):
-            counter.increment()
-    while counter.running:
-        sniff(iface=iface, prn=handle, store=0, timeout=1)
+def rx_sniffer(stats: RssiStats, iface: str):
+    global freq_map, ch_num
+    """Sniff packets and log RSSI from RadioTap headers."""
+    def handle_packet(pkt):
+        if freq_map and pkt.ChannelFrequency != freq_map[ch_num]:
+            return
 
-def draw_chart(freqs, counts, ax):
+        if ch_num>64 and ch_num<96:
+            print("Forbidden channel : {ch_num}");
+        if pkt.haslayer(RadioTap) and hasattr(pkt[RadioTap], 'dBm_AntSignal'):
+            rssi = pkt[RadioTap].dBm_AntSignal
+            if rssi is not None:
+                stats.update(rssi)
+    while stats.running:
+        sniff(iface=iface, prn=handle_packet, store=0, timeout=1)
+
+def draw_chart(freqs, counts, avg_rssis, ax):
     """
     Draw green dots for 0 packets, red dots for >0 packets.
-    Red lines connect only consecutive red points (stop if there is a green in between).
+    Red dot size depends on average RSSI:
+        > -70 dBm -> big
+        -80 to -70 -> medium
+        < -80 dBm -> small
+    Red lines only connect consecutive red points.
     """
     ax.clear()
     ax.set_xlabel('Frequency (MHz)')
     ax.set_ylabel('Packets per scan')
-    ax.set_title('Packet counts (green=0 packets, red=>0 packets)')
+    ax.set_title('Packet counts (RSSI controls red dot size)')
     ax.grid(True, linestyle='--', alpha=0.6)
 
-    # Separate green points
-    green_freqs = [f for f, c in zip(freqs, counts) if c == 0]
-    green_counts = [c for c in counts if c == 0]
+    green_freqs, green_counts = [], []
 
-    # Draw green points (no connecting line)
+    # Process red points in segments
+    red_block_freqs = []
+    red_block_counts = []
+    red_block_sizes = []
+
+    for f, c, rssi in zip(freqs, counts, avg_rssis):
+        if c == 0:
+            # draw green later
+            green_freqs.append(f)
+            green_counts.append(c)
+            # flush red block if we were building one
+            if red_block_freqs:
+                ax.plot(red_block_freqs, red_block_counts, color='red')
+                ax.scatter(red_block_freqs, red_block_counts, color='red', s=red_block_sizes)
+                red_block_freqs, red_block_counts, red_block_sizes = [], [], []
+        else:
+            # determine dot size based on RSSI thresholds
+            if rssi is None:
+                size = 40  # fallback size
+            elif rssi > -70:
+                size = 120   # very strong signal -> big dot
+            elif rssi > -80:
+                size = 70    # medium signal
+            else:
+                size = 30    # weak signal -> small dot
+
+            red_block_freqs.append(f)
+            red_block_counts.append(c)
+            red_block_sizes.append(size)
+
+    # flush any remaining red block
+    if red_block_freqs:
+        ax.plot(red_block_freqs, red_block_counts, color='red')
+        ax.scatter(red_block_freqs, red_block_counts, color='red', s=red_block_sizes)
+
+    # draw green dots
     if green_freqs:
         ax.scatter(green_freqs, green_counts, color='green', label='0 packets')
 
-    # Now handle red points in consecutive blocks
-    red_block_freqs = []
-    red_block_counts = []
+    # add legend entries manually
+    ax.scatter([], [], color='red', s=120, label='> -70 dBm')
+    ax.scatter([], [], color='red', s=70, label='-80 to -70 dBm')
+    ax.scatter([], [], color='red', s=30, label='< -80 dBm')
+    ax.scatter([], [], color='green', s=40, label='0 packets')
 
-    for f, c in zip(freqs, counts):
-        if c > 0:
-            # accumulate red block
-            red_block_freqs.append(f)
-            red_block_counts.append(c)
-        else:
-            # flush the current block if it ends
-            if red_block_freqs:
-                ax.plot(red_block_freqs, red_block_counts, marker='o', color='red')
-                red_block_freqs = []
-                red_block_counts = []
-
-    # flush last block if it ended on a red streak
-    if red_block_freqs:
-        ax.plot(red_block_freqs, red_block_counts, marker='o', color='red')
-
-    # Only show legend once
-    ax.scatter([], [], color='red', label='>0 packets')
-    ax.scatter([], [], color='green', label='0 packets')
     ax.legend()
-    
-    fig.canvas.flush_events()   # ✅ Make sure GUI is updated immediately
+    fig.canvas.flush_events()
     plt.pause(0.02)
 
+ 
+
 def main():
+    global freq_map, ch_num
     def signal_handler(sig, frame):
         print("\n[*] Exiting...")
-        counter.running = False
+        stats.running = False
         rx1_thread.join(timeout=2)
         rx2_thread.join(timeout=2)
         plt.close()
@@ -160,43 +213,54 @@ def main():
 
     print(f"[*] Extracting supported channels (from {RX1})...")
     channels = get_supported_channels_and_freqs(RX1)
+    freq_map  = {info['channel']: info['freq'] for info in channels}
     if not channels:
         print("No channels found. Exiting.")
         sys.exit(1)
     print(f"[*] Found {len(channels)} channels.")
 
-    counter = PacketCounter()
+    stats = RssiStats()
 
-    # start sniffers
-    rx1_thread = threading.Thread(target=rx_sniffer, args=(counter, RX1), daemon=True)
-    rx2_thread = threading.Thread(target=rx_sniffer, args=(counter, RX2), daemon=True)
-    counter.running = True
+    # start sniffers on both adapters
+    rx1_thread = threading.Thread(target=rx_sniffer, args=(stats, RX1), daemon=True)
+    rx2_thread = threading.Thread(target=rx_sniffer, args=(stats, RX2), daemon=True)
+    stats.running = True
     rx1_thread.start()
     rx2_thread.start()
 
-    print("[*] Starting passive packet count scan. Ctrl+C to exit.")
+    print("[*] Starting passive RSSI + packet count scan. Ctrl+C to exit.")
 
     while True:
         counts = []
         freqs = []
+        avg_rssis = []
+
         for ch in channels:
             ch_num = ch['channel']
             freq = ch['freq']
             try:
-                set_channel(RX1, ch_num)
-                set_channel(RX2, ch_num)
+                set_channel(RX1, ch_num)                
             except subprocess.CalledProcessError:
-                print(f"Can't set {ch_num} ({freq} MHz) to {RX1} {RX2} ")
+                print(f"Can't set {ch_num} ({freq} MHz) to {RX1}   ")
 
-            time.sleep(0.1)  # dwell time per channel
+            try:
+                set_channel(RX2, ch_num)                
+            except subprocess.CalledProcessError:
+                print(f"Can't set {ch_num} ({freq} MHz) to {RX2} ")                
 
-            packet_count = counter.get_and_reset()
+            time.sleep(0.1)  # dwell time
+
+            stats_dict = stats.get_stats_and_reset()
+            packet_count = stats_dict['packet_count']
+            avg_rssi = stats_dict['avg_rssi']
+
             counts.append(packet_count)
             freqs.append(freq)
+            avg_rssis.append(avg_rssi)
 
-            print(f"Ch {ch_num} ({freq} MHz): {packet_count} packets")
+            print(f"Ch {ch_num} ({freq} MHz): {packet_count} pkts, avg RSSI={avg_rssi}")
 
-        draw_chart(freqs, counts, ax)
+        draw_chart(freqs, counts, avg_rssis, ax)
         time.sleep(0.1)
 
 if __name__ == '__main__':
