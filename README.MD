@@ -18,5 +18,8 @@ positional arguments:
 ...or download ```/build/wifiscan```
 
 
- and run it.
+# 8812EU2 built-in Radio Scanner 
+
+```sudo python3 8812eu.py```
+
 
