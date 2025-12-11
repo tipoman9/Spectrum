@@ -15,5 +15,8 @@ positional arguments:
 ```pip install scapy rich```  
 ```sudo python3 spec.py```
 
-...or download ```/build/wifiscan``` and run it.
+...or download ```/build/wifiscan```
+
+
+ and run it.
 
