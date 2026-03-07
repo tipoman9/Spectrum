@@ -1,3 +1,7 @@
+# Configures one adapter for Tx and one for Rx, then continuously scans channels by switching both to each channel, 
+# injecting packets on Tx, and measuring RSSI stats on Rx. 
+# Displays results in a live-updating matplotlib chart. Press Ctrl+C to exit.
+
 import subprocess
 import re
 import time

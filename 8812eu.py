@@ -5,6 +5,8 @@ import time
 import signal
 import argparse
 import subprocess
+import threading
+import re
 
 from rich.console import Console
 from rich.live import Live
@@ -40,21 +42,29 @@ def enumerate_8812eu2_interfaces():
     return interfaces
 
 
-def run_passive_scan(iface: str):
+def run_passive_scan(iface: str, scan_freqs=None):
     """
     Run a passive scan on the interface. This can take a few seconds.
-    Output is discarded; we just wait for it to finish.
+    If scan_freqs is provided (list of MHz ints), scan only those frequencies:
+        sudo iw <iface> scan freq f1 f2 ... passive
+    Otherwise:
+        sudo iw <iface> scan passive
     """
-    console.log(f"Running passive scan on {iface}...")
+    if scan_freqs:
+        freq_strs = [str(f) for f in scan_freqs]
+        cmd = ["sudo", "-n", "iw", iface, "scan", "freq", *freq_strs, "passive"]
+    else:
+        cmd = ["sudo", "-n", "iw", iface, "scan", "passive"]
+
     try:
         subprocess.run(
-            ["sudo", "iw", iface, "scan", "passive"],
+            cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
             check=True,
         )
-    except subprocess.CalledProcessError as e:
-        console.print(f"[red]ERROR:[/red] iw scan failed on {iface}: {e}")
+    except subprocess.CalledProcessError:
         return False
     return True
 
@@ -68,7 +78,6 @@ def parse_chan_info(iface: str):
     path = os.path.join("/proc/net/rtl88x2eu", iface, "chan_info")
 
     if not os.path.isfile(path):
-        console.print(f"[red]ERROR:[/red] chan_info not found: {path}")
         return None, []
 
     with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -94,10 +103,9 @@ def parse_chan_info(iface: str):
     while idx < len(lines) and not lines[idx].lstrip().startswith("Index"):
         idx += 1
 
-    # Skip the header and (optional) underline-like header line
-    idx += 1  # move past header
-    # The next line may still be header-like (depends on driver format);
-    # we treat all subsequent lines that have numbers as data.
+    # Skip the header line itself
+    idx += 1
+
     rows = []
     for line in lines[idx:]:
         stripped = line.strip()
@@ -136,10 +144,62 @@ def parse_chan_info(iface: str):
     return bw, rows
 
 
-def make_table(iface: str, bw: str, rows):
+# Cache for channel->frequency maps, built once per interface
+_channel_freq_cache: dict = {}
+
+
+def get_channel_freq_map(iface: str):
+    """
+    Use 'iw dev <iface> info' and 'iw phy <phy> info' to build a mapping:
+        channel_number -> frequency (MHz)
+    Result is cached after the first call for each interface.
+    """
+    if iface in _channel_freq_cache:
+        return _channel_freq_cache[iface]
+
+    try:
+        phy = subprocess.check_output(
+            f"iw dev {iface} info | awk '/wiphy/ {{print \"phy\"$2}}'",
+            shell=True,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        ).strip()
+    except subprocess.CalledProcessError:
+        return {}
+
+    try:
+        iw_list = subprocess.check_output(
+            ["sudo", "-n", "iw", "phy", phy, "info"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except subprocess.CalledProcessError:
+        return {}
+
+    channel_freqs = {}
+    # Example line: " * 5745 MHz [149] ..."
+    freq_match_re = re.compile(r"\s*\*\s*(\d+)\s+MHz\s+\[([0-9]+)\]")
+
+    for line in iw_list.splitlines():
+        m = freq_match_re.match(line)
+        if not m:
+            continue
+        freq = int(m.group(1))
+        ch = int(m.group(2))
+        if ch not in channel_freqs:
+            channel_freqs[ch] = freq
+
+    _channel_freq_cache[iface] = channel_freqs
+    return channel_freqs
+
+
+def make_table(iface: str, bw: str, rows, channel_freqs):
     """
     Build a Rich table similar in style to your original scanner table,
-    but showing the rtl88x2eu utilization stats.
+    but showing the rtl88x2eu utilization stats, with a frequency column
+    immediately after the channel number.
     """
     title_bw = bw if bw is not None else "unknown BW"
     table = Table(
@@ -147,8 +207,8 @@ def make_table(iface: str, bw: str, rows):
         expand=False,
     )
 
-    table.add_column("Idx", justify="right", width=4, no_wrap=True)
     table.add_column("CH", justify="right", width=4, no_wrap=True)
+    table.add_column("Freq (MHz)", justify="right", width=10, no_wrap=True)
     table.add_column("Quality (%)", justify="right", width=12, no_wrap=True)
     table.add_column("Avail (%)", justify="right", width=10, no_wrap=True)
     table.add_column("Util (%)", justify="right", width=9, no_wrap=True)
@@ -159,8 +219,12 @@ def make_table(iface: str, bw: str, rows):
     MAX_BAR_LEN = 40
 
     for r in rows:
-        idx = str(r["index"])
-        ch = str(r["ch"])
+        ch_num = r["ch"]
+        ch_str = str(ch_num)
+
+        freq = channel_freqs.get(ch_num)
+        freq_str = str(freq) if freq is not None else "-"
+
         quality = r["quality"]
         availability = r["availability"]
         util = r["util"]
@@ -209,8 +273,8 @@ def make_table(iface: str, bw: str, rows):
             bar = f"[{color}]{bar_chars}[/{color}]"
 
         table.add_row(
-            idx,
-            ch,
+            ch_str,
+            freq_str,
             q_str,
             a_str,
             u_str,
@@ -222,69 +286,149 @@ def make_table(iface: str, bw: str, rows):
     return table
 
 
+def _scan_worker(iface, stagger_delay, args, live, lock):
+    """
+    Worker run inside a thread for one interface.
+    Sleeps stagger_delay seconds, performs the passive scan, parses the
+    result and immediately refreshes the shared Live table.
+    """
+    try:
+        min_ch = args.min_ch
+        max_ch = args.max_ch
+
+        time.sleep(stagger_delay)
+        if not RUNNING:
+            return
+
+        # Build channel -> frequency map for this interface
+        channel_freqs = get_channel_freq_map(iface)
+
+        # Pre-parse existing chan_info to build the targeted scan frequency list
+        pre_bw, pre_rows = parse_chan_info(iface)
+
+        scan_freqs = None
+        if channel_freqs and pre_rows:
+            filtered_channels = []
+            for r in pre_rows:
+                ch = r.get("ch")
+                if ch is None:
+                    continue
+                if min_ch is not None and ch < min_ch:
+                    continue
+                if max_ch is not None and ch > max_ch:
+                    continue
+                freq = channel_freqs.get(ch)
+                if freq is not None:
+                    filtered_channels.append((ch, freq))
+
+            if not filtered_channels:
+                for ch, freq in channel_freqs.items():
+                    if min_ch is not None and ch < min_ch:
+                        continue
+                    if max_ch is not None and ch > max_ch:
+                        continue
+                    filtered_channels.append((ch, freq))
+
+            filtered_channels.sort(key=lambda x: x[0])
+            scan_freqs = [freq for _, freq in filtered_channels]
+
+        ok = run_passive_scan(iface, scan_freqs=scan_freqs)
+        if not ok:
+            return
+
+        # Parse fresh chan_info immediately after the scan returns
+        bw, rows = parse_chan_info(iface)
+        if not rows:
+            return
+
+        # Apply channel range filter
+        if min_ch is not None or max_ch is not None:
+            rows = [
+                r for r in rows
+                if (min_ch is None or r["ch"] >= min_ch)
+                and (max_ch is None or r["ch"] <= max_ch)
+            ]
+
+        if not rows:
+            return
+
+        table = make_table(iface, bw, rows, channel_freqs)
+        with lock:
+            live.update(table, refresh=True)
+    except Exception:
+        pass  # Never let thread exceptions reach stderr and corrupt the display
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Show rtl88x2eu chan_info in a Rich table."
     )
     parser.add_argument(
-        "iface",
+        "min_ch",
         nargs="?",
-        help="Interface name (e.g. wlx84fc14118093). If omitted, auto-detect.",
+        type=int,
+        help="Minimum channel number (inclusive) to scan/display.",
+    )
+    parser.add_argument(
+        "max_ch",
+        nargs="?",
+        type=int,
+        help="Maximum channel number (inclusive) to scan/display.",
     )
     parser.add_argument(
         "-i",
         "--interval",
         type=float,
-        default=5.0,
+        default=1.0,
         help="Seconds between scans (default: 5.0).",
     )
     args = parser.parse_args()
 
     signal.signal(signal.SIGINT, signal_handler)
 
-    if args.iface:
-        iface = args.iface
-    else:
-        interfaces = enumerate_8812eu2_interfaces()
-        if not interfaces:
-            console.print(
-                "[red]ERROR:[/red] No rtl88x2eu interfaces with chan_info found under /proc/net/rtl88x2eu."
-            )
-            sys.exit(1)
-        iface = interfaces[0]
+    interfaces = enumerate_8812eu2_interfaces()
+    if not interfaces:
         console.print(
-            f"[*] Auto-detected rtl88x2eu interface: [cyan]{iface}[/cyan]"
-        )
-
-    chan_info_path = os.path.join("/proc/net/rtl88x2eu", iface, "chan_info")
-    if not os.path.isfile(chan_info_path):
-        console.print(
-            f"[red]ERROR:[/red] {chan_info_path} does not exist. Is the driver loaded and interface correct?"
+            "[red]ERROR:[/red] No rtl88x2eu interfaces with chan_info found under /proc/net/rtl88x2eu."
         )
         sys.exit(1)
 
     console.print(
-        f"[*] Using interface [cyan]{iface}[/cyan]. Press Ctrl+C to exit."
+        f"[*] Auto-detected {len(interfaces)} rtl88x2eu interface(s): "
+        + ", ".join(f"[cyan]{i}[/cyan]" for i in interfaces)
     )
+
+    if args.min_ch is not None and args.max_ch is not None and args.min_ch > args.max_ch:
+        console.print(
+            f"[red]ERROR:[/red] min_ch ({args.min_ch}) is greater than max_ch ({args.max_ch})."
+        )
+        sys.exit(1)
+
+    console.print("[*] Press Ctrl+C to exit.")
+
+    # Warm up sudo credentials now (with a tty available) so that all
+    # subsequent `sudo -n` calls inside the Live session succeed without
+    # sudo needing to write a password prompt to /dev/tty.
+    subprocess.run(["sudo", "-v"], check=False)
+
+    lock = threading.Lock()
 
     with Live(console=console, screen=True, auto_refresh=False) as live:
         while RUNNING:
-            ok = run_passive_scan(iface)
-            if not ok:
-                time.sleep(args.interval)
-                continue
-
-            bw, rows = parse_chan_info(iface)
-            if not rows:
-                console.print(
-                    "[yellow]Warning:[/yellow] No data rows parsed from chan_info."
+            threads = [
+                threading.Thread(
+                    target=_scan_worker,
+                    args=(iface, idx * 1.0, args, live, lock),
+                    daemon=True,
                 )
-                time.sleep(args.interval)
-                continue
+                for idx, iface in enumerate(interfaces)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
 
-            table = make_table(iface, bw, rows)
-            live.update(table, refresh=True)
-
+            # Brief pause between full scan rounds
             time.sleep(args.interval)
 
 

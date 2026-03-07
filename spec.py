@@ -1,3 +1,5 @@
+# Configures all adapters for Rx (monitor mode), then continuously scans channels by switching to each channel and measuring RSSI stats on that channel.
+# 
 import math
 import subprocess
 import re
