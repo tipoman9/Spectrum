@@ -148,6 +148,23 @@ def parse_chan_info(iface: str):
 _channel_freq_cache: dict = {}
 
 
+def channel_to_freq_mhz(channel: int):
+    """
+    Best-effort conversion from channel number to center frequency in MHz.
+    Used as a fallback when iw-derived mapping is unavailable.
+    """
+    if channel == 14:
+        return 2484
+    if 1 <= channel <= 13:
+        return 2407 + (5 * channel)
+
+    # 5 GHz common channel numbering
+    if 32 <= channel <= 177:
+        return 5000 + (5 * channel)
+
+    return None
+
+
 def get_channel_freq_map(iface: str):
     """
     Use 'iw dev <iface> info' and 'iw phy <phy> info' to build a mapping:
@@ -207,22 +224,24 @@ def make_table(iface: str, bw: str, rows, channel_freqs):
         expand=False,
     )
 
-    table.add_column("CH", justify="right", width=4, no_wrap=True)
-    table.add_column("Freq (MHz)", justify="right", width=10, no_wrap=True)
-    table.add_column("Quality (%)", justify="right", width=12, no_wrap=True)
-    table.add_column("Avail (%)", justify="right", width=10, no_wrap=True)
-    table.add_column("Util (%)", justify="right", width=9, no_wrap=True)
-    table.add_column("WiFi Util (%)", justify="right", width=13, no_wrap=True)
-    table.add_column("Interf (%)", justify="right", width=10, no_wrap=True)
-    table.add_column("Activity", justify="left", width=40, no_wrap=True)
+    table.add_column("CH", justify="right", width=3, no_wrap=True)
+    table.add_column("Freq (MHz)", justify="right", width=5, no_wrap=True)
+    table.add_column("Quality (%)", justify="right", width=6, no_wrap=True)
+    table.add_column("Avail (%)", justify="right", width=6, no_wrap=True)
+    table.add_column("Util (%)", justify="right", width=6, no_wrap=True)
+    table.add_column("WiFi (%)", justify="right", width=6, no_wrap=True)
+    table.add_column("Interf (%)", justify="right", width=6, no_wrap=True)
+    table.add_column("Activity", justify="left", width=20, no_wrap=True)
 
-    MAX_BAR_LEN = 40
+    MAX_BAR_LEN = 20
 
     for r in rows:
         ch_num = r["ch"]
         ch_str = str(ch_num)
 
         freq = channel_freqs.get(ch_num)
+        if freq is None:
+            freq = channel_to_freq_mhz(ch_num)
         freq_str = str(freq) if freq is not None else "-"
 
         quality = r["quality"]
@@ -379,7 +398,7 @@ def main():
         "-i",
         "--interval",
         type=float,
-        default=1.0,
+        default=0.2,
         help="Seconds between scans (default: 5.0).",
     )
     args = parser.parse_args()

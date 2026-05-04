@@ -1,10 +1,44 @@
-# Configures all adapters for Rx (monitor mode), then continuously scans channels by switching to each channel and measuring RSSI stats on that channel.
-# 
+# Passive 5 GHz Wi-Fi spectrum analyzer.
+#
+# Puts up to two Wi-Fi adapters (with names >= 10 chars, e.g. wlx...) into monitor mode,
+# then sweeps 5 GHz channels measuring per-channel RSSI and packet counts in a live table.
+#
+# Requirements:
+#   sudo pip install scapy rich
+#   sudo apt install iw wireless-tools   (iwconfig, iw must be in PATH)
+#
+# Usage:
+#   sudo python3 spec.py [start_channel [end_channel [bw]]]
+#
+#   start_channel  Optional. First channel to scan (nearest smaller real channel used if not exact).
+#   end_channel    Optional. Last channel to scan  (nearest larger  real channel used if not exact).
+#   bw             Optional. Channel bandwidth in MHz: 20 or 40 (default: 40).
+#
+# Examples:
+#   sudo python3 spec.py                  # full 5 GHz range, 40 MHz BW
+#   sudo python3 spec.py 100              # channels 100 through max, 40 MHz BW
+#   sudo python3 spec.py 100 136          # channels 100-136, 40 MHz BW
+#   sudo python3 spec.py 100 136 20       # channels 100-136, 20 MHz BW
+#
+# Runtime keys:
+#   SPACE        Toggle channel bandwidth between HT20 (20 MHz) and HT40+ (40 MHz)
+#   Ctrl+Enter   Write the first channel with >10 WFB-NG packets to /etc/wifibroadcast5G.cfg
+#   Ctrl+C       Exit
+#
+# Display columns:
+#   Channel   Channel number (highlighted = currently tuned; green = no traffic ever seen)
+#   Freq      Center frequency in MHz
+#   Pkts      Packet count for the latest dwell window on this channel
+#   Avg RSSI  Average signal level in dBm  (red > -60, yellow > -75, white <= -75)
+#   WFB       wfb-ng tx.c packet count (cyan). Detected by 57:42 MAC prefix (ASCII "WB").
+#   Activity  Bar chart scaled to packet rate
+#
 import math
+import struct
 import subprocess
 import re
 import time
-from scapy.all import RadioTap, sniff
+from scapy.all import RadioTap, Dot11, sniff
 import threading
 import signal
 import sys
@@ -40,10 +74,11 @@ freq_map = {}
 CHANNEL_HT_MODE = "HT40+"   # will be changed according to CLI or toggling
 CURRENT_BW_MHZ = 40         # 20 or 40, used for header
 
-# References used in signal handler
+# References used in signal handler and keyboard actions
 stats = None
 rx1_thread = None
 rx2_thread = None
+scan_channels = []   # ordered list of channel dicts, set by main()
 
 # === Global per-channel stats (rolling window, reset per-channel before scan) ===
 class GlobalStats:
@@ -59,6 +94,8 @@ class GlobalStats:
         # channel -> (total_rssi, packet_count)
         self.totals = {ch: 0 for ch in channel_numbers}
         self.counts = {ch: 0 for ch in channel_numbers}
+        self.wfb_counts = {ch: 0 for ch in channel_numbers}
+        self.wfb_max_mcs = {ch: None for ch in channel_numbers}
 
     def update(self, channel, rssi):
         with self.lock:
@@ -66,10 +103,19 @@ class GlobalStats:
                 self.totals[channel] += rssi
                 self.counts[channel] += 1
 
+    def update_wfb(self, channel, mcs):
+        with self.lock:
+            if channel in self.wfb_counts:
+                self.wfb_counts[channel] += 1
+            if mcs is not None and channel in self.wfb_max_mcs:
+                cur = self.wfb_max_mcs[channel]
+                if cur is None or mcs > cur:
+                    self.wfb_max_mcs[channel] = mcs
+
     def get_all_stats(self):
         """
         Return a snapshot of stats for all channels without resetting them.
-        Dict: channel -> {avg_rssi, packet_count}
+        Dict: channel -> {avg_rssi, packet_count, wfb_count, wfb_max_mcs}
         """
         with self.lock:
             result = {}
@@ -77,7 +123,12 @@ class GlobalStats:
                 total = self.totals[ch]
                 count = self.counts[ch]
                 avg = total / count if count > 0 else None
-                result[ch] = {"avg_rssi": avg, "packet_count": count}
+                result[ch] = {
+                    "avg_rssi": avg,
+                    "packet_count": count,
+                    "wfb_count": self.wfb_counts.get(ch, 0),
+                    "wfb_max_mcs": self.wfb_max_mcs.get(ch, None),
+                }
             return result
 
     def reset_channel(self, channel):
@@ -87,6 +138,10 @@ class GlobalStats:
                 self.totals[channel] = 0
             if channel in self.counts:
                 self.counts[channel] = 0
+            if channel in self.wfb_counts:
+                self.wfb_counts[channel] = 0
+            if channel in self.wfb_max_mcs:
+                self.wfb_max_mcs[channel] = None
 
 
 def set_monitor_mode(wifi_id):
@@ -156,6 +211,88 @@ def set_channel(wifi_id, channel):
     )
 
 
+# Radiotap field table used by the raw MCS parser: bit -> (alignment, size_in_bytes)
+# Source: https://www.radiotap.org/fields/list  — fields 0-19 only.
+_RT_FIELDS = {
+    0:  (8, 8),   # TSFT
+    1:  (1, 1),   # Flags
+    2:  (1, 1),   # Rate
+    3:  (2, 4),   # Channel (freq u16 + flags u16)
+    4:  (2, 2),   # FHSS
+    5:  (1, 1),   # dBm_AntSignal
+    6:  (1, 1),   # dBm_AntNoise
+    7:  (2, 2),   # Lock_Quality
+    8:  (2, 2),   # TX_Attenuation
+    9:  (2, 2),   # dB_TX_Attenuation
+    10: (1, 1),   # dBm_TX_Power
+    11: (1, 1),   # Antenna
+    12: (1, 1),   # dB_AntSignal
+    13: (1, 1),   # dB_AntNoise
+    14: (2, 2),   # RX_Flags
+    15: (2, 2),   # TX_Flags
+    16: (1, 1),   # RTS_Retries
+    17: (1, 1),   # Data_Retries
+    18: (4, 8),   # XChannel (deprecated)
+    19: (1, 3),   # MCS: known(1) + flags(1) + index(1)
+}
+
+
+def _parse_mcs_from_radiotap(raw: bytes):
+    """
+    Walk raw radiotap bytes and return the MCS index (0-7), or None.
+    Alignment of each field is relative to the start of the radiotap frame,
+    per the radiotap specification.
+    """
+    if len(raw) < 8:
+        return None
+    rt_len = struct.unpack_from('<H', raw, 2)[0]
+    if rt_len > len(raw):
+        return None
+
+    # Walk chained present-flag words (bit 31 of each word means another follows)
+    n_words = 1
+    pos = 4
+    while pos + 4 <= rt_len:
+        if struct.unpack_from('<I', raw, pos)[0] & (1 << 31):
+            n_words += 1
+            pos += 4
+        else:
+            break
+
+    present = struct.unpack_from('<I', raw, 4)[0]
+    if not (present & (1 << 19)):   # MCS bit not set
+        return None
+
+    pos = 4 + n_words * 4           # first payload byte
+    for bit in range(20):
+        if not (present & (1 << bit)):
+            continue
+        align, size = _RT_FIELDS.get(bit, (1, 1))
+        if align > 1 and pos % align:
+            pos += align - (pos % align)
+        if bit == 19:               # MCS field reached
+            if pos + 2 >= rt_len:
+                return None
+            mcs = raw[pos + 2]
+            return mcs if 0 <= mcs <= 7 else None
+        pos += size
+    return None
+
+
+def is_wfb_packet(pkt) -> bool:
+    """
+    Return True if the packet was injected by wfb-ng tx.c.
+    WFB-NG encodes ASCII 'W' (0x57) and 'B' (0x42) as the first two bytes of
+    both addr2 (transmitter) and addr3 (BSSID), making this a hard fingerprint.
+    """
+    if not pkt.haslayer(Dot11):
+        return False
+    d = pkt[Dot11]
+    if d.type != 2 or d.addr2 is None:
+        return False
+    return d.addr2.startswith("57:42:")
+
+
 def rx_sniffer(stats_obj: GlobalStats, iface: str, channel_by_freq: dict):
     """
     Sniff packets and attribute RSSI to the correct channel
@@ -183,29 +320,31 @@ def rx_sniffer(stats_obj: GlobalStats, iface: str, channel_by_freq: dict):
 
         # Update that channel's stats (even if we're currently tuned elsewhere)
         stats_obj.update(ch, rssi)
+        if is_wfb_packet(pkt):
+            raw_frame = getattr(pkt, 'original', None) or bytes(pkt)
+            mcs = _parse_mcs_from_radiotap(raw_frame)
+            stats_obj.update_wfb(ch, mcs)
 
     while stats_obj.running:
         sniff(iface=iface, prn=handle_packet, store=0, timeout=1)
 
 
-def make_table(channels, counts, avg_rssis, current_channel):
-    # Title now includes current bandwidth (20 or 40 MHz)
-    table = Table(
-        title=f"Passive 5 GHz Wi-Fi Scan ({CURRENT_BW_MHZ} MHz, Space to switch)",
-        expand=False
-    )
+def make_table(channels, counts, avg_rssis, wfb_counts, wfb_max_mcs, current_channel):
+    title = f"Passive 5 GHz Wi-Fi Scan ({CURRENT_BW_MHZ} MHz, Space to switch)"
+    if any(w > 10 for w in wfb_counts):
+        title += "  |  [bold yellow]Ctrl+Enter to set WFB Channel[/bold yellow]"
+    table = Table(title=title, expand=False)
 
-    # Fixed widths for 1st, 2nd, and 4th columns
-    table.add_column("Channel", justify="right", width=8,  no_wrap=True)
-    table.add_column("Freq (MHz)", justify="right", width=10, no_wrap=True)
+    table.add_column("Channel", justify="right", min_width=5, no_wrap=True)
+    table.add_column("Freq (MHz)", justify="right", min_width=8, no_wrap=True)
     table.add_column("Pkts", justify="right", width=8,  no_wrap=True)
     table.add_column("Avg RSSI", justify="right", width=10, no_wrap=True)
-    table.add_column("Activity", justify="left", width=50, no_wrap=True)
+    table.add_column("Activity", justify="left", width=51, no_wrap=True)
 
-    MAX_BAR_LEN = 50
+    MAX_BAR_LEN = 45
     FULL_BAR_PACKETS = 1000  # 1000 packets -> 50 chars
 
-    for info, count, rssi in zip(channels, counts, avg_rssis):
+    for info, count, rssi, wfb, mcs in zip(channels, counts, avg_rssis, wfb_counts, wfb_max_mcs):
         ch = info['channel']
         freq = info['freq']
 
@@ -218,9 +357,14 @@ def make_table(channels, counts, avg_rssis, current_channel):
             chan_str = f"[green]{chan_str}[/green]"
             freq_str = f"[green]{freq_str}[/green]"
 
+        # Yellow background + yellow block marker when WFB-NG packets seen on this channel
+        if wfb > 0:
+            chan_str = f"[yellow]█[/yellow][black on yellow]{ch}[/]"
+            freq_str = f"[yellow]█[/yellow][black on yellow]{freq}[/]"
+
         # Highlight the currently scanned channel (first two columns) in black on white
         if ch == current_channel:
-            # Override any previous color (e.g. green)
+            # Override any previous color (e.g. green or yellow)
             chan_str = f"[black on white]{ch}[/]"
             freq_str = f"[black on white]{freq}[/]"
 
@@ -270,6 +414,10 @@ def make_table(channels, counts, avg_rssis, current_channel):
             bar_chars = fill_char * bar_len
             bar = f"[{color}]{bar_chars}[/{color}]"
 
+        if wfb > 0:
+            mcs_label = str(mcs) if mcs is not None else "-"
+            bar = f"[bold cyan]WFB packets={wfb} mcs:{mcs_label}[/bold cyan]"
+
         # Show the real packet count (not scaled)
         table.add_row(chan_str, freq_str, str(count), rssi_str, bar)
 
@@ -292,6 +440,27 @@ def signal_handler(sig, frame):
 
 
 # === Keyboard listener to toggle bandwidth with SPACE ===
+def find_wfb_channel():
+    """Return the first channel number (scan order) with > 10 WFB packets, or None."""
+    if stats is None or not scan_channels:
+        return None
+    all_s = stats.get_all_stats()
+    for info in scan_channels:
+        if all_s.get(info['channel'], {}).get('wfb_count', 0) > 10:
+            return info['channel']
+    return None
+
+
+def apply_wfb_channel(channel_num):
+    """Write channel_num into /etc/wifibroadcast5G.cfg via sed."""
+    sed_expr = f's/^wifi_channel\\s*=.*/wifi_channel={channel_num}/'
+    result = subprocess.run(
+        ['sudo', 'sed', '-i', sed_expr, '/etc/wifibroadcast5G.cfg'],
+        capture_output=True, text=True
+    )
+    return result.returncode == 0
+
+
 def toggle_bandwidth():
     """Toggle global CHANNEL_HT_MODE / CURRENT_BW_MHZ between 20 and 40 MHz."""
     global CHANNEL_HT_MODE, CURRENT_BW_MHZ
@@ -307,7 +476,9 @@ def toggle_bandwidth():
 def keyboard_listener():
     """
     Listen for key presses in raw mode.
-    SPACE toggles bandwidth between 20/40 MHz.
+    SPACE        — toggle bandwidth between HT20 and HT40+.
+    Ctrl+Enter   — write the first channel with >10 WFB packets to
+                   /etc/wifibroadcast5G.cfg (sends \\n in most terminals).
     """
     # If stdin is not a TTY (e.g. some IDE debug consoles), just do nothing.
     if not sys.stdin.isatty():
@@ -321,7 +492,14 @@ def keyboard_listener():
             ch = sys.stdin.read(1)
             if ch == " ":
                 toggle_bandwidth()
-            # you could add more keys here (e.g. 'q' to quit)
+            elif ch == "\n":  # Ctrl+Enter (most terminals send \n, plain Enter sends \r)
+                target = find_wfb_channel()
+                if target is None:
+                    console.print("[yellow]Ctrl+Enter: no channel with >10 WFB packets found[/yellow]")
+                elif apply_wfb_channel(target):
+                    console.print(f"[bold green]Ctrl+Enter: WFB channel set to {target}[/bold green]")
+                else:
+                    console.print(f"[bold red]Ctrl+Enter: failed to write channel {target} to config[/bold red]")
     except Exception:
         pass
     finally:
@@ -332,7 +510,8 @@ def main():
     global freq_map, ch_num, current_channel, current_freq
     global stats, rx1_thread, rx2_thread
     global CHANNEL_HT_MODE, CURRENT_BW_MHZ
-    global ListenIntervalPerChannel  # <-- so we can modify the global
+    global ListenIntervalPerChannel
+    global scan_channels
 
     # --- Command line argument parsing (positional start/end channels + bandwidth) ---
     parser = argparse.ArgumentParser(
@@ -387,6 +566,7 @@ def main():
 
     print(f"[*] Using channel bandwidth: {CURRENT_BW_MHZ} MHz ({CHANNEL_HT_MODE})")
     print("[*] Press SPACE to toggle between 20 MHz (HT20) and 40 MHz (HT40+)")
+    print("[*] Press Ctrl+Enter to write the first WFB channel (>10 pkts) to /etc/wifibroadcast5G.cfg")
 
     signal.signal(signal.SIGINT, signal_handler)
 
@@ -470,6 +650,9 @@ def main():
         ListenIntervalPerChannel = 0.1
     print(f"[*] Dwell per channel: {ListenIntervalPerChannel:.3f} s")
 
+    # Expose the final channel list to keyboard actions
+    scan_channels = channels
+
     # Reverse map: freq -> channel
     channel_by_freq = {info['freq']: info['channel'] for info in channels}
     channel_numbers = [info['channel'] for info in channels]
@@ -499,6 +682,8 @@ def main():
     # Per-channel values used for display (rolling window)
     counts = [0] * len(channels)
     avg_rssis = [None] * len(channels)
+    wfb_counts = [0] * len(channels)
+    wfb_max_mcs = [None] * len(channels)
 
     # Channels that failed to tune on any adapter and should be ignored
     ignored_channels = set()
@@ -564,30 +749,40 @@ def main():
                     if ch_i in ignored_channels:
                         counts[i] = 0
                         avg_rssis[i] = None
+                        wfb_counts[i] = 0
+                        wfb_max_mcs[i] = None
                         continue
 
                     ch_stats = all_stats.get(ch_i, None)
                     if ch_stats is None:
                         counts[i] = 0
                         avg_rssis[i] = None
+                        wfb_counts[i] = 0
+                        wfb_max_mcs[i] = None
                     else:
                         counts[i] = ch_stats["packet_count"]
                         avg_rssis[i] = ch_stats["avg_rssi"]
+                        wfb_counts[i] = ch_stats["wfb_count"]
+                        wfb_max_mcs[i] = ch_stats["wfb_max_mcs"]
 
                 # Build filtered lists without ignored channels for display
                 visible_channels = []
                 visible_counts = []
                 visible_avg_rssis = []
+                visible_wfb_counts = []
+                visible_wfb_max_mcs = []
 
-                for info, cnt, rssi in zip(channels, counts, avg_rssis):
+                for info, cnt, rssi, wfb, mcs in zip(channels, counts, avg_rssis, wfb_counts, wfb_max_mcs):
                     if info['channel'] in ignored_channels:
                         continue
                     visible_channels.append(info)
                     visible_counts.append(cnt)
                     visible_avg_rssis.append(rssi)
+                    visible_wfb_counts.append(wfb)
+                    visible_wfb_max_mcs.append(mcs)
 
                 # Update display on every frequency change
-                table = make_table(visible_channels, visible_counts, visible_avg_rssis, current_channel)
+                table = make_table(visible_channels, visible_counts, visible_avg_rssis, visible_wfb_counts, visible_wfb_max_mcs, current_channel)
                 live.update(table, refresh=True)
 
             # small pause between sweeps
