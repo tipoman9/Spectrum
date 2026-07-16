@@ -1,6 +1,6 @@
 # Passive 5 GHz Wi-Fi spectrum analyzer.
 #
-# Puts up to two Wi-Fi adapters (with names >= 10 chars, e.g. wlx...) into monitor mode,
+# Puts up to two Wi-Fi adapters (USB adapters with wlx... names) into monitor mode,
 # then sweeps 5 GHz channels measuring per-channel RSSI and packet counts in a live table.
 #
 # Requirements:
@@ -56,7 +56,7 @@ ListenIntervalPerChannel = 0.1
 
 def enumerate_long_wifi_adapters():
     result = subprocess.check_output(
-        "iwconfig 2>&1 | grep '^[a-zA-Z0-9]' | awk 'length($1) >= 10 {print $1}' | sort",
+        "iwconfig 2>&1 | grep '^wlx' | awk '{print $1}' | sort",
         shell=True,
         text=True
     )
@@ -79,6 +79,7 @@ stats = None
 rx1_thread = None
 rx2_thread = None
 scan_channels = []   # ordered list of channel dicts, set by main()
+current_regdomain = '??'
 
 # === Global per-channel stats (rolling window, reset per-channel before scan) ===
 class GlobalStats:
@@ -211,6 +212,22 @@ def set_channel(wifi_id, channel):
     )
 
 
+def get_regdomain():
+    try:
+        output = subprocess.check_output(['iw', 'reg', 'get'], text=True, stderr=subprocess.DEVNULL)
+        in_global = False
+        for line in output.splitlines():
+            if line.strip() == 'global':
+                in_global = True
+            elif in_global:
+                m = re.match(r'country\s+(\w+):', line)
+                if m:
+                    return m.group(1)
+    except Exception:
+        pass
+    return '??'
+
+
 # Radiotap field table used by the raw MCS parser: bit -> (alignment, size_in_bytes)
 # Source: https://www.radiotap.org/fields/list  — fields 0-19 only.
 _RT_FIELDS = {
@@ -330,7 +347,7 @@ def rx_sniffer(stats_obj: GlobalStats, iface: str, channel_by_freq: dict):
 
 
 def make_table(channels, counts, avg_rssis, wfb_counts, wfb_max_mcs, current_channel):
-    title = f"Passive 5 GHz Wi-Fi Scan ({CURRENT_BW_MHZ} MHz, Space to switch)"
+    title = f"Passive 5 GHz Wi-Fi Scan ({CURRENT_BW_MHZ} MHz, Space to switch) | Reg: {current_regdomain}"
     if any(w > 10 for w in wfb_counts):
         title += "  |  [bold yellow]Ctrl+Enter to set WFB Channel[/bold yellow]"
     table = Table(title=title, expand=False)
@@ -512,6 +529,7 @@ def main():
     global CHANNEL_HT_MODE, CURRENT_BW_MHZ
     global ListenIntervalPerChannel
     global scan_channels
+    global current_regdomain
 
     # --- Command line argument parsing (positional start/end channels + bandwidth) ---
     parser = argparse.ArgumentParser(
@@ -569,6 +587,14 @@ def main():
     print("[*] Press Ctrl+Enter to write the first WFB channel (>10 pkts) to /etc/wifibroadcast5G.cfg")
 
     signal.signal(signal.SIGINT, signal_handler)
+
+    current_regdomain = get_regdomain()
+    if current_regdomain != 'BG':
+        print(f"[*] Regulatory domain is '{current_regdomain}', setting to BG...")
+        subprocess.run(['sudo', 'iw', 'reg', 'set', 'BG'], check=True)
+        current_regdomain = 'BG'
+    else:
+        print(f"[*] Regulatory domain already BG.")
 
     print(f"[*] Setting {RX1} to monitor mode...")
     set_monitor_mode(RX1)
@@ -698,6 +724,8 @@ def main():
                 ignored_channels.clear()
                 # small pause to avoid thrashing
                 time.sleep(0.2)
+
+            current_regdomain = get_regdomain()
 
             # Scan all channels in order
             for idx, ch_info in enumerate(channels):

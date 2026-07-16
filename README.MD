@@ -79,6 +79,50 @@ sudo ./build/wifiscan [start_channel [end_channel [bw]]]
 
 ---
 
+# Active Two-Adapter Spectrum Analyzer (`spectrum.py`)
+
+Active RF channel quality scanner using one adapter as a transmitter and a second as a receiver. For each channel, it injects a burst of known packets on the Tx adapter and measures RSSI on the Rx adapter, then plots the results in a live-updating matplotlib chart.
+
+```bash
+sudo python3 spectrum.py
+```
+
+**How it works**
+
+1. Auto-detects two adapters with interface names ≥ 10 characters and assigns one as Tx, one as Rx.
+2. Sets both adapters to monitor mode.
+3. Queries `iw list` to discover all supported channels and their frequencies.
+4. Enters a continuous scan loop: for each channel, both adapters are tuned to that channel, a burst of 10 × 1400-byte packets is injected at MCS0, and RSSI stats are collected by the Rx sniffer thread.
+5. After each full sweep, the chart is redrawn.
+
+**Requirements**
+
+```
+pip install scapy matplotlib
+```
+
+*matplotlib with TkAgg backend is required for the live chart.*
+
+**Display**
+
+| Series | Color | Meaning |
+|--------|-------|---------|
+| Avg RSSI (known) | Blue | Average RSSI of packets injected by the Tx adapter |
+| Max RSSI (unknown) | Orange (dashed) | Highest RSSI seen from ambient/third-party traffic |
+| Packet loss | Red dot | Channel where fewer than 10 injected packets were received |
+
+Press `Ctrl+C` to exit.
+
+**Key parameters** (top of `spectrum.py`)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PACKET_COUNT` | `10` | Packets injected per channel per sweep |
+| `PACKET_LEN` | `1400` | Payload size in bytes |
+| `DELAY_BETWEEN_CHANNELS` | `0.02 s` | Dwell time after injection before reading stats |
+
+---
+
 # 8812EU2 Built-in Radio Scanner
 
 Hardware-level RF scanner using the RTL8812EU2 chip's built-in scanning capability.
